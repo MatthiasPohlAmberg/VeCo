@@ -19,7 +19,25 @@ import torch
 import librosa
 import soundfile as sf
 import webrtcvad
-import whisper
+try:
+    from faster_whisper import WhisperModel
+    HAS_FASTER_WHISPER = True
+except ImportError:
+    WhisperModel = None
+    HAS_FASTER_WHISPER = False
+try:
+    import whisper
+except ImportError:
+    whisper = None
+try:
+    import torchaudio
+    # Some torchaudio builds don't expose set_audio_backend; provide a safe no-op to maintain compatibility
+    if not hasattr(torchaudio, "set_audio_backend"):
+        def _noop_set_audio_backend(backend):
+            return None
+        setattr(torchaudio, "set_audio_backend", _noop_set_audio_backend)
+except Exception:
+    torchaudio = None
 
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.metrics import pairwise_distances
@@ -122,8 +140,16 @@ class LoggerFactory:
         logger.handlers.clear()
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         sh = logging.StreamHandler(sys.stdout); sh.setFormatter(fmt)
-        fh = logging.FileHandler(log_path, encoding="utf-8"); fh.setFormatter(fmt)
-        logger.addHandler(sh); logger.addHandler(fh)
+        # Use delayed file handler to avoid holding file handles open on Windows
+        try:
+            fh = logging.FileHandler(log_path, encoding="utf-8", delay=True)
+            fh.setFormatter(fmt)
+            logger.addHandler(sh)
+            logger.addHandler(fh)
+        except Exception as e:
+            # If the file cannot be opened (permissions, lock), fall back to console-only logging
+            logger.addHandler(sh)
+            logger.warning(f"Could not create file handler for {log_path}: {e}. Using stdout only.")
         return logger
 
 # ======================= Audio IO =======================
@@ -243,20 +269,57 @@ class ECAPAEmbedder(BaseEmbedder):
         def _load(savedir_arg):
             # speechbrain 1.0 uses sb.inference.*, older versions use sb.pretrained.*
             try:
-                return sb.inference.EncoderClassifier.from_hparams(
-                    source="speechbrain/spkrec-ecapa-voxceleb",
-                    run_opts={"device": dev},
-                    savedir=savedir_arg,
-                    # Tip: newer SpeechBrain versions accept overrides:
-                    # overrides={"pretrainer": {"collect_in": None}}
-                )
+                # Some SpeechBrain builds may not expose 'inference' namespace.
+                # Additionally, on Windows creating symlinks may fail (WinError 1314).
+                # To be robust, attempt to call the high-level API and fall back
+                # to a safe copy-based symlink emulation when necessary.
+                try:
+                    return sb.inference.EncoderClassifier.from_hparams(
+                        source="speechbrain/spkrec-ecapa-voxceleb",
+                        run_opts={"device": dev},
+                        savedir=savedir_arg,
+                    )
+                except Exception:
+                    # Fall through to handled pretrained API below
+                    pass
             except AttributeError:
-                return sb.pretrained.EncoderClassifier.from_hparams(
-                    source="speechbrain/spkrec-ecapa-voxceleb",
-                    run_opts={"device": dev},
-                    savedir=savedir_arg,
-                )
+                # Older SpeechBrain API path
+                pass
+            # Prepare to call sb.pretrained and intercept Path.symlink_to to avoid WinError 1314
+            import pathlib, shutil
+            orig_symlink = pathlib.Path.symlink_to
+            def _copy_instead(self, target, target_is_directory=False):
+                # Attempt to copy the source to the destination instead of symlinking
+                try:
+                    src = pathlib.Path(target)
+                    if src.is_dir():
+                        shutil.copytree(src, self, dirs_exist_ok=True)
+                    else:
+                        self.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, self)
+                except Exception:
+                    # fallback to original symlink attempt
+                    return orig_symlink(self, target, target_is_directory)
 
+            try:
+                pathlib.Path.symlink_to = _copy_instead
+                # Try pretrained API; pass overrides if supported by newer versions
+                try:
+                    return sb.pretrained.EncoderClassifier.from_hparams(
+                        source="speechbrain/spkrec-ecapa-voxceleb",
+                        run_opts={"device": dev},
+                        savedir=savedir_arg,
+                        overrides={"pretrainer": {"collect_in": None}},
+                    )
+                except TypeError:
+                    # older SpeechBrain may not accept overrides
+                    return sb.pretrained.EncoderClassifier.from_hparams(
+                        source="speechbrain/spkrec-ecapa-voxceleb",
+                        run_opts={"device": dev},
+                        savedir=savedir_arg,
+                    )
+            finally:
+                pathlib.Path.symlink_to = orig_symlink
         try:
             # Faster: use collect_in/symlinks (Windows may raise error 1314)
             self.cls = _load(savedir)
@@ -426,15 +489,58 @@ class WhisperTranscriber:
         eff_dev = self.cfg.device  # hier ist das effektive Device bereits gesetzt
         self.logger.info("Loading Whisper model ...")
         t0 = time.time()
-        self.model = whisper.load_model(self.cfg.model_name, device=eff_dev)
+        
+        # Try faster-whisper first (GPU-optimized), then fall back to openai-whisper
+        self.model = None
+        self.use_faster_whisper = False
+        if HAS_FASTER_WHISPER and WhisperModel is not None:
+            try:
+                compute_type = "float16" if eff_dev == "cuda" else "int8_float16"
+                self.logger.debug("Loading faster-whisper size=%s device=%s compute_type=%s", 
+                                  self.cfg.model_name, eff_dev, compute_type)
+                self.model = WhisperModel(self.cfg.model_name, device=eff_dev, compute_type=compute_type)
+                self.use_faster_whisper = True
+                self.logger.info("faster-whisper loaded in %.2fs (device=%s, compute=%s)", 
+                                 time.time() - t0, eff_dev, compute_type)
+            except Exception as e:
+                self.logger.warning("faster-whisper failed: %s, trying openai-whisper fallback", e)
+        
+        # Fallback to openai-whisper
+        if self.model is None and whisper is not None:
+            try:
+                self.logger.debug("Loading openai-whisper size=%s on device=%s", self.cfg.model_name, eff_dev)
+                self.model = whisper.load_model(self.cfg.model_name, device=eff_dev)
+                self.use_faster_whisper = False
+                self.logger.info("openai-whisper loaded in %.2fs (device=%s)", time.time() - t0, eff_dev)
+            except Exception as e:
+                self.logger.error("openai-whisper also failed: %s", e)
+        
         took = time.time() - t0
-        if eff_dev == "cuda":
-            self.logger.info(f"Whisper loaded in {took:.2f}s on CUDA ({describe_cuda()}).")
+        if self.model is None:
+            self.logger.error("No Whisper implementation could be loaded (size=%s)", self.cfg.model_name)
         else:
-            self.logger.info(f"Whisper loaded in {took:.2f}s on CPU.")
+            impl = "faster-whisper" if self.use_faster_whisper else "openai-whisper"
+            if eff_dev == "cuda":
+                self.logger.info(f"Whisper ({impl}) loaded in {took:.2f}s on CUDA ({describe_cuda()}).")
+            else:
+                self.logger.info(f"Whisper ({impl}) loaded in {took:.2f}s on CPU.")
+    
     def transcribe_wav(self, wav_path: str) -> str:
-        res = self.model.transcribe(wav_path, **self.cfg.whisper_kw)
-        return (res.get("text") or "").strip()
+        if self.model is None:
+            return "[No Whisper model loaded]"
+        try:
+            if self.use_faster_whisper:
+                # faster-whisper returns (segments, info) tuple
+                segments, info = self.model.transcribe(wav_path, **self.cfg.whisper_kw)
+                pieces = [seg.text.strip() for seg in segments if hasattr(seg, 'text') and seg.text.strip()]
+                return " ".join(pieces).strip()
+            else:
+                # openai-whisper returns a dict
+                res = self.model.transcribe(wav_path, **self.cfg.whisper_kw)
+                return (res.get("text") or "").strip()
+        except Exception as e:
+            self.logger.error("Transcription failed for %s: %s", wav_path, e)
+            return f"[Transcription failed: {e}]"
 
 # ======================= Pipeline =======================
 class Pipeline:
@@ -451,8 +557,17 @@ class Pipeline:
 
     def process_file(self, in_path: str) -> Tuple[bool, Optional[str]]:
         base = self.audio.safe_basename(in_path)
-        out_txt = os.path.join(self.cfg.audio_dir, f"{base}{self.cfg.output_suffix}.txt")
-        tmpdir = tempfile.mkdtemp(prefix=f"{base}_", dir=self.cfg.audio_dir)
+        # Prefer writing into configured audio_dir, but fall back to system temp if it's unavailable
+        target_dir = self.cfg.audio_dir
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except Exception as e:
+            # Could be missing drive or permission issue on test systems - fall back to tempdir
+            self.logger.warning(f"Cannot create audio_dir '{target_dir}' ({e}), falling back to system temp dir.")
+            target_dir = tempfile.gettempdir()
+
+        out_txt = os.path.join(target_dir, f"{base}{self.cfg.output_suffix}.txt")
+        tmpdir = tempfile.mkdtemp(prefix=f"{base}_", dir=target_dir)
         seg_wav = os.path.join(tmpdir, "segment.wav")
         try:
             wav16 = self.audio.convert_to_wav16k_mono(in_path, tmpdir)
@@ -543,8 +658,22 @@ def run_file(in_path: str, **kwargs) -> Tuple[bool, Optional[str]]:
         logger.info(f"CUDA active: {describe_cuda()}")
     else:
         logger.info("CUDA not available - using CPU")
+
     pipe = Pipeline(cfg, logger)
-    return pipe.process_file(in_path)
+    try:
+        result = pipe.process_file(in_path)
+    finally:
+        # Close and remove handlers to release any file locks (important on Windows)
+        for h in list(logger.handlers):
+            try:
+                h.close()
+            except Exception:
+                pass
+            try:
+                logger.removeHandler(h)
+            except Exception:
+                pass
+    return result
 
 def run_batch(audio_dir: Optional[str] = None, **kwargs) -> None:
     """
@@ -562,4 +691,16 @@ def run_batch(audio_dir: Optional[str] = None, **kwargs) -> None:
     else:
         logger.info("CUDA not available - using CPU")
     pipe = Pipeline(cfg, logger)
-    pipe.run_batch()
+    try:
+        pipe.run_batch()
+    finally:
+        # Ensure handlers are closed to avoid file locks when cleaning up dirs
+        for h in list(logger.handlers):
+            try:
+                h.close()
+            except Exception:
+                pass
+            try:
+                logger.removeHandler(h)
+            except Exception:
+                pass

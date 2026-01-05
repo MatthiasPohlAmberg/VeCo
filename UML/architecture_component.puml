@@ -1,0 +1,32 @@
+@startuml
+title veco-ai Component Overview (current modular layout)
+
+package "veco_ai" {
+  [Vectorize] as Vectorize
+  [Embedding] as Embedding
+  [VisionHelper] as Vision
+  [Audio IO] as Audio
+  [FAISS Index] as Faiss
+  [Storage (JSON/SQLite/Mongo)] as Storage
+}
+
+[Vectorize] --> [Embedding] : embeddings\n(SBERT or fallback)
+[Vectorize] --> [Audio IO] : load Whisper\n+ transcribe audio/video
+[Vectorize] --> [VisionHelper] : image\nclassify/caption (optional)
+[Vectorize] --> [FAISS Index] : add/search\nvectors
+[Vectorize] --> [Storage (JSON/SQLite/Mongo)] : load/save records
+[Vectorize] --> [Ollama] : optional summaries\n& RAG answers
+[Vectorize] ..> [storages.py] : optional backends
+[VisionHelper] ..> [torchvision] : optional
+[Audio IO] ..> [whisper] : optional
+[Embedding] ..> [sentence-transformers] : preferred
+[Embedding] ..> [FallbackSentenceEmbedder] : deterministic fallback
+[FAISS Index] ..> [faiss-cpu] : required
+
+note right of [Vectorize]
+  External modules (veco_diarization.py,
+  veco_pic_describe, storages.py) are optional
+  and loaded only when present.
+end note
+
+@enduml

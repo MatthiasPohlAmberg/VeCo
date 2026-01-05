@@ -1,6 +1,9 @@
 # Core numerical & ML stack
 numpy>=1.24,<2.0
 scipy>=1.10,<1.12
+# NOTE: torch, torchaudio, torchvision are GPU-optimized (CUDA 12.8 for RTX 5080 Laptop)
+# Install with: pip install --index-url https://download.pytorch.org/whl/cu128 torch torchaudio torchvision
+# Or for CPU-only: pip install torch torchaudio torchvision
 torch>=2.1,<2.3
 torchaudio>=2.1,<2.3
 torchvision>=0.16,<0.18
@@ -14,9 +17,12 @@ webrtcvad-wheels>=2.0.10,<2.1
 moviepy>=1.0.3,<2.0
 pytesseract>=0.3.10,<0.4
 Pillow>=10.2,<11
+# Primary: faster-whisper (GPU-optimized, much faster than openai-whisper)
+faster-whisper>=1.0.0,<2.0
+# Fallback: openai-whisper (optional, for comparison/compatibility)
+openai-whisper>=20250101,<2025.02
 
 # NLP / RAG
-openai-whisper>=20231117,<20250000
 ollama>=0.1.6,<0.3
 sentencepiece>=0.1.99,<0.2
 sacremoses>=0.0.53,<0.1
@@ -31,4 +37,6 @@ speechbrain>=0.5.15,<0.6
 tqdm>=4.66,<4.67
 
 # Optional vision captioning support (install on demand)
-# transformers>=4.37,<5
+transformers>=4.37,<5
+
+nvidia-cudnn

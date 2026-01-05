@@ -1,13 +1,13 @@
 # veco-ai
 
 veco-ai is a Python toolkit (Python 3.10-3.11) that converts a broad range of document types - text, PDF, Word, PowerPoint, images, audio, and video - into vector representations that can be queried through Retrieval Augmented Generation (RAG).  
-Embeddings are stored inside a FAISS index and can optionally be persisted to JSON (fallback), SQLite, or MongoDB. The integrated RAG interface lets you query knowledge bases via local **Ollama** models.
+Embeddings are stored inside a FAISS index and can optionally be persisted to JSON (fallback), SQLite, or MongoDB. The integrated RAG interface lets you query knowledge bases via local **Ollama** models. The current codebase is modularised into small units (`audio.py`, `embedding.py`, `vision.py`, `deps.py`) with `veco_ai.py` orchestrating everything.
 
 ## Features
 
 - Automatic **input detection** for text, PDF, Word, PowerPoint, images, audio, and video
 - **Text extraction** via `pdfplumber`, `python-docx`, `python-pptx`, `pytesseract`, `moviepy`, and `whisper`
-- **Speaker diarization** (optional through `veco_diarization.py`)
+- **Speaker diarization** (optional external module `veco_diarization.py` if available)
 - **Vision extensions**:
   - OCR via `pytesseract`
   - CNN classification (torchvision ResNet)
@@ -18,22 +18,23 @@ Embeddings are stored inside a FAISS index and can optionally be persisted to JS
 - **Persistence** backends: JSON (fallback, stand-alone), SQLite, or MongoDB
 - **RAG queries**: End-to-end helper (`query()`) that retrieves context and triggers an Ollama response
 
-## Project Structure
+## Project Structure (current)
 
 ```
 .
 |-- veco_ai/
-|   |-- __init__.py
-|   |-- veco_ai.py              # Core vectorization library
-|   |-- veco_diarization.py  # Optional speaker diarization pipeline
-|   `-- veco_pic_describe.py # Optional image captioning helpers
-|-- test/
-|   `-- veco_test.py         # Example usage script
-|-- requirements.txt
+|   |-- __init__.py           # Public API (Vectorize)
+|   |-- veco_ai.py            # Orchestrator: detection, extraction, chunking, RAG
+|   |-- embedding.py          # SBERT loading + deterministic fallback embedder
+|   |-- audio.py              # Whisper loading + audio/video transcription
+|   |-- vision.py             # torchvision classification + external captions
+|   `-- deps.py               # Safe optional imports (torch, faiss, whisper, ollama, ...)
+|-- test/                     # Unit + integration tests
+|-- uml/                      # PlantUML source diagrams (text-based)
+|-- UML/                      # Legacy rendered diagrams (PDF/SVG)
+|-- requirements*.txt
 |-- pyproject.toml / setup.py
-|-- test_data/               # Sample files for testing
-|-- vector_db.json           # Example JSON database (fallback storage)
-`-- UML/                     # Architecture diagrams
+`-- run_tests.py              # Helper to run pytest locally
 ```
 
 ## Dependencies
@@ -56,41 +57,87 @@ Embeddings are stored inside a FAISS index and can optionally be persisted to JS
 
 ## Installation
 
-### 1. Create a virtual environment
+### 1. Create a virtual environment and install dependencies (Windows PowerShell)
 
-```bash
-./setup_venv.ps1
-# or
-python3.11 -m venv .venv
-.venv\Scripts\activate      # Windows
-source .venv/bin/activate   # Linux/macOS
+The setup script **automatically detects NVIDIA GPUs** and installs the appropriate PyTorch wheels:
+
+**Auto-detect GPU (recommended):**
+```powershell
+# Run in PowerShell (if execution policy blocks it, prepend: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass)
+& .\setup_venv.ps1
 ```
 
-### 2. Install the base dependencies
-
-```bash
-pip install veco_ai
+**Force GPU installation** (even if `nvidia-smi` is not detected):
+```powershell
+& .\setup_venv.ps1 -UseGPU
 ```
 
-For local development instead of the published wheel, install from source:
+**Alternative: Manual venv + pip:**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 
-```bash
+# CPU variant (default)
 pip install -r requirements.txt
-# or
-pip install -e .
+
+# GPU variant (CUDA 12.8)
+pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio --extra-index-url https://pypi.org/simple
+pip install -r requirements.txt  # (will skip torch packages already installed)
 ```
 
-### 3. Configure PyTorch (optional)
+**Linux / macOS:**
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-Follow the official [PyTorch installation guide](https://pytorch.org/get-started/locally/) for your GPU/CPU setup.  
-For a CPU-only environment the default `pip install` from the requirements is sufficient.
+### 2. Install development dependencies
+
+**Development installation (with tests, linting, type checking):**
+```bash
+pip install -r requirements-dev.txt
+```
+
+**Or install from source:**
+```bash
+pip install -e .                    # Standard
+pip install -e .[dev]               # With dev extras
+```
+
+### 3. PyTorch GPU Configuration (Optional)
+
+The `setup_venv.ps1` script **automatically detects and configures GPU support** on Windows:
+- If `nvidia-smi` is found, GPU wheels (CUDA 12.8) are installed.
+- If not found or on CPU-only systems, CPU wheels are installed.
+
+To manually switch versions:
+- **CUDA 12.8:** Use `https://download.pytorch.org/whl/cu128`
+- **CUDA 12.1:** Use `https://download.pytorch.org/whl/cu121`
+- **CUDA 11.8:** Use `https://download.pytorch.org/whl/cu118`
+- See the [PyTorch installation guide](https://pytorch.org/get-started/locally/) for other versions.
+
+### 4. Run tests (optional, dev installation only)
+
+```bash
+# Run all tests
+pytest test/ -v
+
+# Run with coverage
+pytest test/ --cov=veco_ai --cov-report=html
+
+# Run specific test module
+pytest test/test_veco_ai.py -v
+```
+
+See [TESTING.md](TESTING.md) for complete testing documentation.
 
 ## Usage
 
-### Example script (`tests/veco_test.py`)
+### Example script (`test/veco_test.py`)
 
 ```bash
-python tests/veco_test.py
+python test/veco_test.py
 ```
 
 The script loads or creates `vector_db.json`, vectorizes all files in the `test_data/` folder, and saves the updated database.
@@ -122,22 +169,59 @@ print(res["answer"])
 
 The central class is `Vectorize`:
 
-- **Input detection**: identifies the file type
-- **Text extraction**: uses type-specific libraries
-- **Optional compression**: generates summaries through Ollama
-- **Chunking**: splits text into overlapping segments
-- **Embedding**: performed with `sentence-transformers`
-- **Storage**: FAISS index plus JSON/SQLite/MongoDB backends
-- **RAG**: retrieves relevant context and optionally queries an Ollama model
+- **Input detection**: identifies the file type and dispatches to specialised extractors
+- **Extraction**: text (txt/pdf/docx/pptx), OCR (pytesseract), audio/video (Whisper), optional vision extras
+- **Chunking**: splits text into overlapping segments via `chunk_text`
+- **Embedding**: uses `sentence-transformers` when available, otherwise a deterministic fallback
+- **Indexing**: FAISS `IndexIDMap` stores embeddings with stable IDs
+- **Storage**: JSON fallback or optional external backends (SQLite/MongoDB via `storages.py`)
+- **RAG**: retrieves relevant context and can call Ollama for summaries/answers when installed
+
+### UML diagrams (PlantUML)
+
+Text-based PlantUML sources live in `uml/`:
+
+- `uml/architecture_component.puml` — Component overview of the modular layout
+- `uml/vectorize_sequence.puml` — Sequence flow of the `vectorize()` pipeline
+
+Render locally (requires PlantUML + Java or Docker):
+
+```bash
+plantuml uml/architecture_component.puml uml/vectorize_sequence.puml
+```
 
 ## Development
 
-Install the development extras to run linting and tests:
+### Install development dependencies
 
 ```bash
-pip install .[dev]
-pytest
+pip install -r requirements-dev.txt
+# or
+pip install -e .[dev]
 ```
+
+### Run linting and tests
+
+```bash
+# Run all tests with coverage
+pytest test/ -v --cov=veco_ai
+
+# Format code
+black veco_ai/ test/
+
+# Lint code
+ruff check veco_ai/ test/
+
+# Type checking
+mypy veco_ai/
+```
+
+### Documentation
+
+For comprehensive testing guide, architecture review, and optimization recommendations, see:
+- [TESTING.md](TESTING.md) — Testing guide and troubleshooting
+- [CODE_OPTIMIZATION.md](CODE_OPTIMIZATION.md) — Architecture analysis and optimization roadmap
+- [.github/copilot-instructions.md](.github/copilot-instructions.md) — AI agent guidance
 
 ## License
 

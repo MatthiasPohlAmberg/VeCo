@@ -1,0 +1,35 @@
+@startuml
+title Vectorize() happy-path flow
+
+actor User
+participant "Vectorize\n(vectorize)" as V
+participant "File system" as FS
+participant "Extraction\n(PDF/Docx/PPTX/OCR/Audio)" as X
+participant "chunk_text" as Chunk
+participant "Embedder" as Emb
+participant "FAISS\nIndexIDMap" as F
+participant "Storage\n(JSON/SQLite/Mongo)" as S
+
+User -> V : vectorize(path)
+V -> V : detect_input_type()
+V -> FS : read input file
+FS --> V : bytes/content
+V -> X : extract_text_from_*()
+X --> V : raw_text
+V -> V : optional vision extras\n(optional diarization/caption)
+V -> Chunk : split(raw_text)
+Chunk --> V : chunks
+V -> Emb : encode(chunks)
+Emb --> V : vectors
+V -> F : add_with_ids(vectors, ids)
+V -> S : upsert records\n(write-through)
+
+alt use_compression enabled
+  V -> "Ollama" : generate summary
+  "Ollama" --> V : summary text
+  V -> S : persist summary metadata
+end
+
+V --> User : done / contexts ready
+
+@enduml

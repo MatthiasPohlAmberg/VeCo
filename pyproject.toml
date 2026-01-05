@@ -62,10 +62,20 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-  "pytest",
-  "black",
-  "ruff",
-  "mypy",
+  "pytest>=7.0",
+  "pytest-cov>=4.0",
+  "pytest-timeout>=2.1",
+  "pytest-mock>=3.10",
+  "black>=23.0",
+  "ruff>=0.1",
+  "mypy>=1.0",
+]
+
+test = [
+  "pytest>=7.0",
+  "pytest-cov>=4.0",
+  "pytest-timeout>=2.1",
+  "pytest-mock>=3.10",
 ]
 
 pic-describe = [
